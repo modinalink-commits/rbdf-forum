@@ -236,7 +236,7 @@ function moneyReceipt(r, m, verifyUrl) {
 @media(max-width:640px){.mr-r{flex-wrap:wrap}.mr-r span{flex:1 1 100%;margin-left:44px}.mr-pd{align-self:center;transform:rotate(-6deg)}.mr-h img{max-width:60%}.mr-h{flex-wrap:wrap}.mr-h .mr-tg{display:none}.mr-b{grid-template-columns:1fr}.mr-r.w{grid-column:auto}.mr-w{display:none}.mr-m{flex-direction:column;padding-top:34px}.mr-k{flex-direction:column;align-items:stretch}.mr-t span{font-size:18px;padding:6px 26px}}
 @media print{@page{size:A5 landscape;margin:0}body{background:#fff!important}.noprint,header,nav{display:none!important}.mr{border:0;border-radius:0;max-width:none;zoom:.78}*{-webkit-print-color-adjust:exact;print-color-adjust:exact}}
 </style>
-<div class="mr-bar noprint"><button class="btn" onclick="print()">Print / Save PDF</button></div>
+<div class="mr-bar noprint"><button class="btn" onclick="print()">Print</button>${ADMHOST ? `<a class="btn o" href="/admin/receipt/${encodeURIComponent(r.no)}.pdf" download>Download PDF</a><a class="btn o" href="/admin/receipt/${encodeURIComponent(r.no)}.png" download>Download photo</a>` : ''}</div>
 <div class="mr">${r.status === 'valid' ? '' : '<div class="mr-x">CANCELLED</div>'}
 <div class="mr-h"><img src="https://rbdf.org/logo.png" alt="Riazuddin Bazar Business Development Forum"><div class="mr-ad"><div class="t3">রিয়াজউদ্দিন বাজার ব্যবসায়ী উন্নয়ন ফোরাম</div><div class="ad">দোকান নং ৩, ২য় তলা, এস এস টাওয়ার, গোটহাট,<br>১৯ সেন্ট্রাল রোড, কোতোয়ালি, চট্টগ্রাম</div></div><div class="mr-tg">Together For a Stronger Business Community</div></div>
 <div class="mr-t"><span>MONEY RECEIPT</span></div>
@@ -245,7 +245,7 @@ function moneyReceipt(r, m, verifyUrl) {
 ${row('👤', 'Received From', e(m.name_en))}${row('🪪', 'Member ID', e(m.id))}${row('🪙', 'Payment Purpose', e(r.kind) + (r.note ? ' · ' + e(r.note) : ''), 'w')}
 ${row('৳', 'The Amount of', 'TK. ' + num(r.amount) + ' <small style="font-weight:400;color:#4A5468">(' + e(words(r.amount)) + ' taka only)</small>', 'amt')}${row('👛', 'Paid by', e((r.method || '') + (r.txn ? ' · ' + r.txn : '')))}
 ${row('🧾', 'Total Deposit Amount', 'TK. ' + num(dep))}${row('⏱', 'Due Amount', 'TK. ' + num(ds.total))}</div>
-<div class="mr-k"><div class="mr-rm"><b>Remarks :</b><div>${e(r.note || '')}</div><div></div></div><div style="text-align:center">${qr(verifyUrl)}<div class="mut" style="font-size:10px">Scan to verify</div></div><div class="mr-s"><div class="n">${e(mname(r.approved_by || r.collected_by || r.by))}</div><div class="l">Received by</div></div></div>
+<div class="mr-k"><div class="mr-rm"><b>Remarks :</b><div>${e(r.note || '')}</div><div></div></div><div style="text-align:center">${qr(verifyUrl)}<div class="mut" style="font-size:10px">Scan to verify</div></div><div class="mr-s"><div class="n">${e(who(r.approved_by || r.collected_by || r.by))}</div><div class="l">Received by</div></div></div>
 <div class="mr-ft"><span>📍 Riazuddin Bazar, Kotwali, Chattogram</span><span>📞 01324884488</span><span>✉ info@riazuddinbazarforum.com</span></div></div>`;
 }
 function receiptCard(p, m, verifyUrl) { return moneyReceipt(p, m, verifyUrl); }
@@ -258,6 +258,7 @@ function audit(u, cat, action, prev, next, req) { try { run('INSERT INTO audit(t
 const isStaff = u => !!u && (u.is_admin || /^(President|Secretary|Treasurer|Assistant Secretary)$/i.test(u.role || ''));
 const isApprover = u => !!u && (u.id === 'admin' || /^(President|Secretary)$/i.test(u.role || ''));
 const isTop = u => !!u && (u.id === 'admin' || /^President$/i.test(u.role || ''));
+const who = id => { const x = /^ADM-(\d+)$/.exec(String(id || '')); if (x) { const r = q1('SELECT name FROM admin_users WHERE id=?', +x[1]); if (r) return r.name; } if (id === 'admin') { const r = q1("SELECT name FROM admin_users WHERE username='admin'"); if (r) return r.name; } return mname(id); };
 const mname = id => { const m = q1('SELECT name_en FROM members WHERE id=?', id); return m ? m.name_en : id; };
 const av = (id, n) => `<img src="https://api.rbdf.org/photo/${e(id)}.jpg" alt="" onerror="this.style.display='none'" style="width:${n}px;height:${n}px;border-radius:50%;object-fit:cover;object-position:top;background:#E3F5EC;flex:none">`;
 const nomPhoto = id => { const d = q1("SELECT id FROM documents WHERE member_id=? AND dtype='Photo' AND name LIKE 'Nominee%' ORDER BY id LIMIT 1", id); return d ? `<a href="/admin/documents/file/${d.id}" title="Nominee photo"><img src="/admin/documents/file/${d.id}" style="width:96px;height:96px;border-radius:50%;object-fit:cover;object-position:top"></a>` : ''; };
@@ -293,6 +294,16 @@ const dueSig = id => sign('due|' + id).slice(0, 16);
 const dueUrl = id => `https://verify.rbdf.org/due/${id}/${dueSig(id)}`;
 const duePdfUrl = id => dueUrl(id) + '.pdf';
 const pdfCache = new Map();
+async function receiptRender(r, m, kind) {
+  const base = (process.env.PDF_URL || 'http://pdf:3000'), go = { waitUntil: 'networkidle0', timeout: 15000 };
+  const html = page('Receipt ' + r.no, '<style>.mr-bar{display:none!important}body{background:#fff!important;margin:0}.mr{margin:0 auto}</style><div style="padding:' + (kind === 'pdf' ? '0' : '14px') + '">' + moneyReceipt(r, m, 'https://verify.rbdf.org/?r=' + r.no) + '</div>');
+  const payload = kind === 'pdf' ? { html, options: { preferCSSPageSize: true, printBackground: true }, gotoOptions: go } : { html, options: { type: 'png', fullPage: true }, viewport: { width: 940, height: 600, deviceScaleFactor: 2 }, gotoOptions: go };
+  const rs = await fetch(base + (kind === 'pdf' ? '/pdf' : '/screenshot'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(25000) });
+  if (!rs.ok) throw new Error(kind + ' ' + rs.status);
+  const buf = Buffer.from(await rs.arrayBuffer()), magic = kind === 'pdf' ? '%PDF' : '\x89PNG';
+  if (buf.length < 1000 || buf.slice(0, magic.length).toString('latin1') !== magic) throw new Error('bad ' + kind);
+  return buf;
+}
 async function dueRender(m, kind) {
   const ds = dueState(m.id), key = kind + '|' + m.id + '|' + ds.total + '|' + ds.open.length + '|' + today(), hit = pdfCache.get(key);
   if (hit) return hit;
@@ -843,6 +854,7 @@ ${tbl(['#', 'Due date', 'Instalment', 'Paid', 'Balance', 'Status'], ins.map(i =>
     out('/admin/reports', 'Reports', 'Pick a report, choose the period, then export.', `<form id="rf" class="row card" style="margin-bottom:16px"><label>From<input type="date" name="from"></label><label>To<input type="date" name="to" value="${today()}"></label><label>Member (member ledger)${sel('m', [['', '–'], ...memberOpts(true)], '')}</label></form><div class="grid" style="grid-template-columns:repeat(auto-fit,minmax(280px,1fr))">${REPORTS.map(([k, l, d]) => `<div class="card"><b>${l}</b><p class="mut">${d}</p><div class="row">${['csv|Excel', 'print|PDF', 'print|Print'].map(s => { const [f, n] = s.split('|'); return `<a class="btn o s" href="#" onclick="return rg('${k}','${f}')">${n}</a>`; }).join('')}</div></div>`).join('')}</div><script>function rg(r,f){const d=new FormData(document.getElementById('rf'));const q=new URLSearchParams({r,fmt:f,from:d.get('from')||'',to:d.get('to')||'',m:d.get('m')||''});location.href='/admin/reports?'+q;return false}</script>`); return true;
   }
   // ----- notices & sms
+  { const rm = /^\/admin\/receipt\/([\w-]+)\.(pdf|png)$/.exec(p); if (rm) { const pr1 = q1('SELECT * FROM payments WHERE no=?', rm[1]), pm1 = pr1 && q1('SELECT * FROM members WHERE id=?', pr1.member_id); if (!pm1) { send(res, 404, 'Not found'); return true; } try { const rb = await receiptRender(pr1, pm1, rm[2]); res.writeHead(200, { 'Content-Type': rm[2] === 'pdf' ? 'application/pdf' : 'image/png', 'Content-Length': rb.length, 'Cache-Control': 'no-store', 'Content-Disposition': 'attachment; filename="Receipt-' + pr1.no + '.' + rm[2] + '"' }); res.end(rb); } catch (er) { console.error('receipt file', er.message); go('/admin/print?t=receipt&id=' + encodeURIComponent(pr1.no) + '&m=' + flash('!The PDF service is busy. Please try again, or use Print and choose Save as PDF.')); } return true; } }
   { const pm = /^\/admin\/duephoto\/(RBF-\d{3})\.png$/.exec(p); if (pm) { const mm1 = q1("SELECT * FROM members WHERE id=? AND id!='admin'", pm[1]); if (!mm1) { send(res, 404, 'Not found'); return true; } try { const pb = await dueRender(mm1, 'png'); res.writeHead(200, { 'Content-Type': 'image/png', 'Content-Length': pb.length, 'Cache-Control': 'no-store', 'Content-Disposition': (url.searchParams.get('dl') ? 'attachment' : 'inline') + '; filename="Due-Notice-' + mm1.id + '.png"' }); res.end(pb); } catch (er) { console.error('due photo', er.message); send(res, 502, 'Photo service is busy, try again'); } return true; } }
   if (p === '/admin/whatsapp') {
     if (POST && act === 'savewa') { const t = String(post.msg || '').trim().slice(0, 2000); if (t) { kvset('wa_msg', t); audit(u, 'Notices', 'WhatsApp standard message saved', '', '', req); go('/admin/whatsapp', 'Saved as the standard monthly message.'); } else go('/admin/whatsapp', '!Message is empty.'); return true; }
