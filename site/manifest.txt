@@ -3,6 +3,7 @@ hold.html
 logo.png
 favicon.png
 pad.jpg
+pay-methods.jpg
 
 photo-RBF-101.jpg
 photo-RBF-102.jpg
