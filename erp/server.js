@@ -427,18 +427,41 @@ setInterval(() => { const t = new Date(Date.now() + 6 * 3600e3); const last = q1
 setTimeout(() => { const last = q1("SELECT ts FROM backups WHERE status='Success' ORDER BY id DESC LIMIT 1"); if (!last || Date.now() - new Date(last.ts) > 24 * 3600e3) backupNow('Daily database'); }, 15000);
 // approvals
 function nextReceipt() { const yy = today().slice(2, 4), n = q1("SELECT COALESCE(MAX(seq),0)+1 n FROM payments WHERE no LIKE ?", `RBF-${yy}-%`).n; return [`RBF-${yy}-${String(n).padStart(4, '0')}`, n]; }
+function applyPayEffects(p, no, uid) {
+  run("INSERT INTO ledger(member_id,date,ref,descr,credit,kind,created) VALUES(?,?,?,?,?,'payment',?)", p.member_id, p.paid_on, no, p.kind, p.amount, new Date().toISOString());
+  accPost(accFor(p.method), p.paid_on, 'receipt', p.amount, no, p.kind + ' · ' + p.member_id, uid);
+  if (p.loan_id) { let left = p.amount; q('SELECT * FROM loan_inst WHERE loan_id=? ORDER BY n', p.loan_id).forEach(i => { const need = i.amount - i.paid; if (left > 0 && need > 0) { const x = Math.min(need, left); run('UPDATE loan_inst SET paid=paid+? WHERE loan_id=? AND n=?', x, i.loan_id, i.n); left -= x; } }); const open = q1('SELECT COUNT(*) c FROM loan_inst WHERE loan_id=? AND paid<amount', p.loan_id).c; if (!open) run("UPDATE loans SET status='closed' WHERE id=?", p.loan_id); }
+  if (p.project_id) run('INSERT INTO project_inv(project_id,member_id,amount,ref) VALUES(?,?,?,?)', p.project_id, p.member_id, p.amount, no);
+}
+function undoPayEffects(p) {
+  run("DELETE FROM ledger WHERE ref=? AND member_id=? AND kind='payment'", p.no, p.member_id);
+  run("DELETE FROM acc_txn WHERE ref=? AND kind='receipt'", p.no);
+  if (p.loan_id) { let left = p.amount; q('SELECT * FROM loan_inst WHERE loan_id=? ORDER BY n DESC', p.loan_id).forEach(i => { if (left > 0 && i.paid > 0) { const x = Math.min(i.paid, left); run('UPDATE loan_inst SET paid=paid-? WHERE loan_id=? AND n=?', x, i.loan_id, i.n); left -= x; } }); run("UPDATE loans SET status='running' WHERE id=? AND status='closed'", p.loan_id); }
+  if (p.project_id) run('DELETE FROM project_inv WHERE ref=?', p.no);
+}
 function approvePayment(p, u, req) {
   if (periodClosed(p.paid_on) && cfg().ctl.month_lock) return '!The month ' + ym(p.paid_on) + ' is closed.';
   const [no, seq] = nextReceipt(); const old = p.no;
   run("UPDATE payments SET no=?, seq=?, status='valid', approved_by=? WHERE no=?", no, seq, u.id, old);
-  run("INSERT INTO ledger(member_id,date,ref,descr,credit,kind,created) VALUES(?,?,?,?,?,'payment',?)", p.member_id, p.paid_on, no, p.kind, p.amount, new Date().toISOString());
-  accPost(accFor(p.method), p.paid_on, 'receipt', p.amount, no, p.kind + ' · ' + p.member_id, u.id);
-  if (p.loan_id) { let left = p.amount; q('SELECT * FROM loan_inst WHERE loan_id=? ORDER BY n', p.loan_id).forEach(i => { const need = i.amount - i.paid; if (left > 0 && need > 0) { const x = Math.min(need, left); run('UPDATE loan_inst SET paid=paid+? WHERE loan_id=? AND n=?', x, i.loan_id, i.n); left -= x; } }); const open = q1('SELECT COUNT(*) c FROM loan_inst WHERE loan_id=? AND paid<amount', p.loan_id).c; if (!open) run("UPDATE loans SET status='closed' WHERE id=?", p.loan_id); }
-  if (p.project_id) run('INSERT INTO project_inv(project_id,member_id,amount,ref) VALUES(?,?,?,?)', p.project_id, p.member_id, p.amount, no);
+  applyPayEffects(p, no, u.id);
   audit(u, 'Payments', 'Approved payment ' + no, old + ' pending', no + ' ' + p.amount, req);
   const m = q1('SELECT * FROM members WHERE id=?', p.member_id);
   if (m && (cfg().ctl.auto_sms || p.sms)) queueSms(m.mobile, `RBF: Receipt ${no}, BDT ${num(p.amount)} received for ${p.kind}. Thank you. Verify: verify.rbdf.org/?r=${no}`, m.id);
   return 'Approved. Receipt ' + no + ' issued.';
+}
+function editPayment(p, v, u, req) {
+  const lock = cfg().ctl.month_lock;
+  if (lock && (periodClosed(p.paid_on) || periodClosed(v.paid_on))) return '!The month is closed. It cannot be edited.';
+  const prev = `${p.kind} · ${p.amount} · ${p.paid_on} · ${p.method}${p.txn ? ' · ' + p.txn : ''}${p.note ? ' · ' + p.note : ''}`;
+  db.exec('BEGIN');
+  try {
+    if (p.status === 'valid') undoPayEffects(p);
+    run('UPDATE payments SET amount=?, kind=?, paid_on=?, method=?, txn=?, note=?, loan_id=?, project_id=? WHERE no=?', v.amount, v.kind, v.paid_on, v.method, v.txn, v.note, v.loan_id, v.project_id, p.no);
+    if (p.status === 'valid') applyPayEffects({ ...p, ...v }, p.no, u.id);
+    db.exec('COMMIT');
+  } catch (err) { try { db.exec('ROLLBACK'); } catch {} return '!Could not save: ' + err.message; }
+  audit(u, 'Payments', 'Edited payment ' + p.no, prev, `${v.kind} · ${v.amount} · ${v.paid_on} · ${v.method}${v.txn ? ' · ' + v.txn : ''}${v.note ? ' · ' + v.note : ''}`, req);
+  return 'Payment ' + p.no + ' updated.';
 }
 
 // ---- admin layout + reports
@@ -703,26 +726,58 @@ ${missing.length ? `<div class="msg err">Missing: ${missing.join(', ')}</div>` :
   }
   let m4 = /^\/admin\/documents\/file\/(\d+)$/.exec(p);
   if (m4) { const d = q1('SELECT * FROM documents WHERE id=?', m4[1]); if (!d || (/NID/.test(d.dtype) && !(isTop(u) || u.role === 'Secretary'))) { send(res, 403, 'Not allowed'); return true; } audit(u, 'Documents', 'Viewed ' + d.dtype + ' of ' + d.member_id, '', d.name, req); const ext = d.name.toLowerCase().split('.').pop(); const ct = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' }[ext] || 'application/octet-stream'; res.writeHead(200, { 'Content-Type': ct, 'Content-Disposition': 'inline', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-store', 'Content-Security-Policy': "default-src 'none'; img-src 'self' data:" }); res.end(fs.readFileSync(FILES + '/' + d.file)); return true; }
-  // ----- collect payment
+  // ----- collect payment: form -> preview -> confirm (also used for editing)
+  const pv = (po) => ({ member_id: String(po.member_id || ''), kind: String(po.kind || ''), amount: parseInt(po.amount) || 0, method: String(po.method || 'Cash'), paid_on: String(po.paid_on || today()), txn: String(po.txn || ''), note: String(po.note || ''), loan_id: parseInt(po.loan_id) || null, project_id: parseInt(po.project_id) || null, sms: po.sms ? 1 : 0 });
+  const payForm = (v, editNo) => {
+    const preMember = v.member_id || '', due = !editNo && preMember ? dueState(preMember) : null;
+    const byKind = {}; if (due) c.cats.forEach(cat => { const t = due.open.filter(d => String(d.descr || '').toLowerCase().startsWith(cat.toLowerCase())).reduce((x, d) => x + d.left, 0); if (t > 0) byKind[cat] = t; });
+    const defKind = v.kind || (byKind['Monthly Contribution'] ? 'Monthly Contribution' : (Object.keys(byKind)[0] || 'Share Capital'));
+    const amt = v.amount || byKind[defKind] || '';
+    const mem = editNo ? `<div><b>${e(v.member_id)} · ${e(mname(v.member_id))}</b><div class="mut">Receipt ${e(editNo)} · the member cannot be changed. For a wrong member, reverse the entry and enter it again.</div></div>${hid({ member_id: v.member_id, no: editNo })}` : `<label>Member<select name="member_id" required onchange="location.href='?m='+this.value"><option value="">Select…</option>${q("SELECT id,name_en,shares FROM members WHERE id!='admin' AND status='active' ORDER BY seq").map(m => `<option value="${e(m.id)}" ${m.id === preMember ? 'selected' : ''}>${e(m.id)} · ${e(m.name_en)} · ${m.shares} share · Due ${num(dueState(m.id).total)} BDT</option>`).join('')}</select></label>`;
+    return `<form method="post" action="${editNo ? '/admin/payedit' : '/admin/collect'}" class="card grid" style="max-width:620px">${mem}
+<label>Payment type${sel('kind', c.cats, defKind, editNo ? '' : `onchange="var m=${e(JSON.stringify(byKind))};var a=document.getElementById('pamt');a.value=m[this.value]||'';a.placeholder=m[this.value]?'':'No pending due for this type - enter the amount'"`)}</label><label>Amount (BDT)<input id="pamt" name="amount" type="number" min="1" required value="${e(amt)}" ${amt ? '' : 'placeholder="No pending due for this type - enter the amount"'}></label><label>Payment method${sel('method', c.methods, v.method || 'Cash')}</label><label>Payment date<input name="paid_on" type="date" value="${e(v.paid_on || today())}"></label><label>Transaction ID / bank reference (optional)<input name="txn" value="${e(v.txn || '')}"></label>
+<label>Loan (for loan repayment)${sel('loan_id', [['', '–'], ...q("SELECT id,member_id FROM loans WHERE status IN ('approved','running','closed')").map(l => [l.id, 'Loan #' + l.id + ' · ' + l.member_id])], v.loan_id || '')}</label><label>Project (for project investment)${sel('project_id', [['', '–'], ...q('SELECT id,name FROM projects').map(l => [l.id, l.name])], v.project_id || '')}</label><label>Note<input name="note" value="${e(v.note || '')}"></label>
+${editNo ? '' : `<label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="sms" value="1" ${v.sms === 0 ? '' : 'checked'} style="min-height:auto"> Send SMS with receipt</label>`}<button class="btn" name="step" value="preview">Preview receipt</button><div class="mut">${editNo ? 'You will see a before/after comparison and the receipt preview first. Nothing changes until you confirm. The receipt number stays the same, and the ledger and accounts are updated automatically. Every edit is written to the audit log.' : 'Step 1 of 2: you will see the receipt preview first. The payment is saved only when you confirm there. When the treasurer collects, the president or secretary must confirm it. Payments entered by the president or secretary are approved immediately, the receipt is generated and it is added to the accounts. If less is paid, the balance stays as due (partial payment).'}</div></form>`;
+  };
+  const payPreview = (v, m, editNo, old) => {
+    let rc = moneyReceipt({ no: editNo || 'Assigned on approval', status: 'valid', paid_on: v.paid_on, kind: v.kind, note: v.note, method: v.method, txn: v.txn, amount: v.amount, by: u.id, approved_by: u.id }, m, 'https://verify.rbdf.org/');
+    rc = rc.replace(/<div class="mr-bar noprint">[\s\S]*?<\/div>/, '');
+    const hv = Object.fromEntries(Object.entries({ ...v, ...(editNo ? { no: editNo } : {}) }).map(([k, x]) => [k, x == null ? '' : x]));
+    const fld = [['Payment type', 'kind'], ['Amount', 'amount'], ['Method', 'method'], ['Date', 'paid_on'], ['Transaction / reference', 'txn'], ['Note', 'note']];
+    const diff = old ? `<div class="card" style="max-width:900px;margin:0 auto 14px"><b>What will change</b><table style="margin-top:8px"><tr><th>Field</th><th>Before</th><th>After</th></tr>${fld.map(([l, k]) => { const o = String(old[k] ?? ''), n = String(v[k] ?? ''); return `<tr><td>${l}</td><td>${e(o) || '–'}</td><td${o !== n ? ' style="background:#FFF1D6;font-weight:700"' : ''}>${e(n) || '–'}</td></tr>`; }).join('')}</table></div>` : '';
+    const saveLbl = editNo ? 'Confirm &amp; save changes' : isApprover(u) ? 'Confirm &amp; approve, issue receipt' : 'Confirm &amp; submit for approval';
+    return `<div class="card" style="max-width:900px;margin:0 auto 14px;border-color:#F1C46B;background:#FFF9EA"><b>PREVIEW: not saved yet.</b> Check everything on the receipt below. Press <b>${saveLbl}</b> to save, or <b>Edit</b> to go back and correct it.${editNo ? ' Total deposit and due on the preview show the balance before this change.' : ' The receipt number is assigned when it is approved. Total deposit and due on the preview show the balance before this payment.'}</div>${diff}${rc}<div class="row" style="max-width:900px;margin:16px auto"><form method="post" action="${editNo ? '/admin/payedit' : '/admin/collect'}" style="display:contents">${hid(hv)}<button class="btn o" name="step" value="edit">← Edit</button><button class="btn" name="step" value="save">${saveLbl}</button></form></div>`;
+  };
   if (p === '/admin/collect') {
     if (POST) {
-      const m = q1("SELECT * FROM members WHERE id=? AND id!='admin'", post.member_id), amt = parseInt(post.amount); if (!m || !(amt > 0)) { go('/admin/collect', '!Choose a member and enter a valid amount.'); return true; }
-      if (cfg().ctl.month_lock && periodClosed(post.paid_on || today())) { go('/admin/collect', '!That month is closed.'); return true; }
+      const v = pv(post), m = q1("SELECT * FROM members WHERE id=? AND id!='admin'", v.member_id), step = String(post.step || 'preview');
+      if (step === 'edit') { out('/admin/collect', 'Collect Payment & Receipt', 'Correct the details, then preview the receipt again.', payForm(v)); return true; }
+      if (!m || !(v.amount > 0)) { go('/admin/collect', '!Choose a member and enter a valid amount.'); return true; }
+      if (cfg().ctl.month_lock && periodClosed(v.paid_on)) { go('/admin/collect', '!That month is closed.'); return true; }
+      if (step !== 'save') { out('/admin/collect', 'Preview receipt', 'Check the receipt. Nothing is saved until you confirm.', payPreview(v, m)); return true; }
       const id = 'P-' + crypto.randomBytes(4).toString('hex');
-      run("INSERT INTO payments(no,seq,member_id,amount,kind,paid_on,note,status,created,by,method,txn,collected_by,loan_id,project_id) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)", id, 0, m.id, amt, String(post.kind), String(post.paid_on || today()), String(post.note || ''), new Date().toISOString(), u.id, String(post.method), String(post.txn || ''), u.id, parseInt(post.loan_id) || null, parseInt(post.project_id) || null);
-      if (post.sms) run('UPDATE payments SET note=note WHERE no=?', id);
-      audit(u, 'Payments', 'Payment entered (pending)', '', m.id + ' ' + amt + ' ' + post.kind, req);
-      if (isApprover(u)) { const r = approvePayment(q1('SELECT * FROM payments WHERE no=?', id), u, req); go('/admin/approvals?t=done&m=' + flash(r.startsWith('!') ? r : r + ' It is listed below.')); return true; }
+      run("INSERT INTO payments(no,seq,member_id,amount,kind,paid_on,note,status,created,by,method,txn,collected_by,loan_id,project_id) VALUES(?,?,?,?,?,?,?,'pending',?,?,?,?,?,?,?)", id, 0, m.id, v.amount, v.kind, v.paid_on, v.note, new Date().toISOString(), u.id, v.method, v.txn, u.id, v.loan_id, v.project_id);
+      audit(u, 'Payments', 'Payment entered (pending)', '', m.id + ' ' + v.amount + ' ' + v.kind, req);
+      if (isApprover(u)) { const r = approvePayment({ ...q1('SELECT * FROM payments WHERE no=?', id), sms: v.sms }, u, req); go('/admin/approvals?t=done&m=' + flash(r.startsWith('!') ? r : r + ' It is listed below, with an Edit button.')); return true; }
       go('/admin/approvals', 'Submitted for approval. A second person must approve it.'); return true;
     }
-    const preMember = url.searchParams.get('m') || '', due = preMember ? dueState(preMember) : null;
-    const byKind = {}; if (due) c.cats.forEach(cat => { const t = due.open.filter(d => String(d.descr || '').toLowerCase().startsWith(cat.toLowerCase())).reduce((x, d) => x + d.left, 0); if (t > 0) byKind[cat] = t; });
-    const defKind = byKind['Monthly Contribution'] ? 'Monthly Contribution' : (Object.keys(byKind)[0] || 'Share Capital');
-    out('/admin/collect', 'Collect Payment & Receipt', 'Pick a member and take the payment. The receipt is generated automatically and an SMS is sent.', `<div class="row" style="margin-bottom:14px"><span class="chip">1 Payment entry</span>›<span class="chip">2 Pending approval</span>›<span class="chip">3 Approved</span>›<span class="chip">4 Receipt</span>›<span class="chip">5 Ledger</span>›<span class="chip">6 SMS / WhatsApp</span></div>
-<form method="post" class="card grid" style="max-width:620px"><label>Member<select name="member_id" required onchange="location.href='?m='+this.value"><option value="">Select…</option>${q("SELECT id,name_en,shares FROM members WHERE id!='admin' AND status='active' ORDER BY seq").map(m => `<option value="${e(m.id)}" ${m.id === preMember ? 'selected' : ''}>${e(m.id)} · ${e(m.name_en)} · ${m.shares} share · Due ${num(dueState(m.id).total)} BDT</option>`).join('')}</select></label>
-<label>Payment type${sel('kind', c.cats, defKind, `onchange="var m=${e(JSON.stringify(byKind))};var a=document.getElementById('pamt');a.value=m[this.value]||'';a.placeholder=m[this.value]?'':'No pending due for this type - enter the amount'"`)}</label><label>Amount (BDT)<input id="pamt" name="amount" type="number" min="1" required value="${byKind[defKind] || ''}" ${byKind[defKind] ? '' : 'placeholder="No pending due for this type - enter the amount"'}></label><label>Payment method${sel('method', c.methods, 'Cash')}</label><label>Payment date<input name="paid_on" type="date" value="${today()}"></label><label>Transaction ID / bank reference (optional)<input name="txn"></label>
-<label>Loan (for loan repayment)${sel('loan_id', [['', '–'], ...q("SELECT id,member_id FROM loans WHERE status IN ('approved','running')").map(l => [l.id, 'Loan #' + l.id + ' · ' + l.member_id])], '')}</label><label>Project (for project investment)${sel('project_id', [['', '–'], ...q('SELECT id,name FROM projects').map(l => [l.id, l.name])], '')}</label><label>Note<input name="note"></label>
-<label style="flex-direction:row;align-items:center;gap:8px"><input type="checkbox" name="sms" value="1" checked style="min-height:auto"> Send SMS with receipt</label><button class="btn">${isApprover(u) ? 'Save payment &amp; issue receipt' : 'Submit for approval'}</button><div class="mut">When the treasurer collects, the president or secretary must confirm it. Payments entered by the president or secretary are approved immediately, the receipt is generated and it is added to the accounts. If less is paid, the balance stays as due (partial payment).</div></form>`); return true;
+    const preMember = q1("SELECT id FROM members WHERE id=? AND id!='admin'", msg) ? msg : '';
+    send(res, 200, ashell(u, '/admin/collect', 'Collect Payment & Receipt', 'Pick a member and enter the payment. You will see the receipt preview before anything is saved.', `<div class="row" style="margin-bottom:14px"><span class="chip">1 Payment entry</span>›<span class="chip">2 Preview</span>›<span class="chip">3 Confirm / approve</span>›<span class="chip">4 Receipt</span>›<span class="chip">5 Ledger</span>›<span class="chip">6 SMS / WhatsApp</span></div>${payForm({ member_id: preMember })}`, preMember ? '' : msg)); return true;
+  }
+  // ----- edit a payment (pending or approved)
+  if (p === '/admin/payedit') {
+    const no = String(POST ? post.no : url.searchParams.get('no') || ''), old = q1("SELECT * FROM payments WHERE no=? AND status IN ('valid','pending')", no);
+    if (!old) { go('/admin/approvals?t=done', '!Payment not found.'); return true; }
+    if (!(isApprover(u) || (old.status === 'pending' && old.by === u.id))) { go('/admin/approvals?t=done', '!Only the President, Secretary or Administrator can edit a payment.'); return true; }
+    const m = q1('SELECT * FROM members WHERE id=?', old.member_id), step = String(post.step || 'preview');
+    if (POST) {
+      const v = { ...pv(post), member_id: old.member_id };
+      if (step === 'edit') { out('/admin/payedit', 'Edit payment ' + no, 'Correct the details, then preview again.', payForm(v, no)); return true; }
+      if (!(v.amount > 0)) { go('/admin/payedit?no=' + encodeURIComponent(no), '!Enter a valid amount.'); return true; }
+      if (step !== 'save') { out('/admin/payedit', 'Preview changes to ' + no, 'Nothing is saved until you confirm.', payPreview(v, m, no, old)); return true; }
+      const r = editPayment(old, v, u, req); go('/admin/approvals?t=done&m=' + flash(r), r.startsWith('!') ? r : undefined); return true;
+    }
+    out('/admin/payedit', 'Edit payment ' + no, 'Change the details, then preview. The receipt number stays the same.', payForm({ ...old, sms: 0 }, no)); return true;
   }
   // ----- approvals
   if (p === '/admin/approvals') {
@@ -740,8 +795,8 @@ ${missing.length ? `<div class="msg err">Missing: ${missing.join(', ')}</div>` :
     const btns = (kind, id, by) => by === u.id && c.ctl.maker && u.id !== 'admin' ? '<span class="mut">Your own entry</span>' : isApprover(u) ? `<form method="post" class="row">${hid({ kind, id })}${need === kind + id ? '<input name="code" placeholder="Code" style="min-height:36px;width:90px" autofocus>' : ''}<button class="btn s" name="act" value="approve">Approve</button><button class="btn d s" name="act" value="reject">Reject</button></form>` : '<span class="mut">Needs President/Secretary</span>';
     const tabs = [['pay', 'Payments ' + pr.length], ['exp', 'Expenses ' + ex.length], ['loan', 'Loans ' + ln.length], ['done', 'Approved payments']].map(([k, l]) => `<a class="chip ${tab === k ? 'on' : ''}" href="?t=${k}">${l}</a>`).join(' ');
     const done = tab === 'done' ? q("SELECT * FROM payments WHERE status='valid' ORDER BY seq DESC LIMIT 50") : [];
-    const body = tab === 'done' ? tbl(['Receipt', 'Member', 'Date', 'Type', 'Amount', 'Method', 'Entered by', 'Approved by', ''], done.map(r => [e(r.no), e(r.member_id) + ' ' + e(mname(r.member_id)), fmtD(r.paid_on), e(r.kind), money(r.amount), e(r.method) + (r.txn ? '<div class="mut">' + e(r.txn) + '</div>' : ''), e(r.by || ''), e(r.approved_by || ''), `<a class="btn o s" href="/admin/print?t=receipt&id=${encodeURIComponent(r.no)}">Receipt</a>`]), 'No approved payments yet.') : tab === 'pay' ? tbl(['Member', 'Date', 'Type', 'Amount', 'Method', 'Collected by', ''], pr.map(r => [e(r.member_id) + ' ' + e(mname(r.member_id)), fmtD(r.paid_on), e(r.kind), money(r.amount), e(r.method) + (r.txn ? '<div class="mut">' + e(r.txn) + '</div>' : ''), e(r.by), btns('pay', r.no, r.by)]), 'No payments waiting.') : tab === 'exp' ? tbl(['Date', 'Head', 'Paid to', 'Amount', 'Requested by', ''], ex.map(r => [fmtD(r.date), e(r.head), e(r.paid_to), money(r.amount), e(r.requested_by), btns('exp', r.id, r.requested_by)]), 'No expenses waiting.') : tbl(['Borrower', 'Amount', 'Instalment', 'Requested by', ''], ln.map(r => [e(r.member_id) + ' ' + e(mname(r.member_id)), money(r.amount), money(r.inst_amount) + ' × ' + r.inst_count, e(r.requested_by), btns('loan', r.id, r.requested_by)]), 'No loans waiting.');
-    out('/admin/approvals', 'Approvals', 'Entries from the treasurer wait here for the President or Secretary. Payments entered by the Administrator, President or Secretary are approved immediately and appear under Approved payments.', `<div class="row" style="margin-bottom:14px">${tabs}</div>${body}<div class="card" style="margin-top:16px"><b>RULES</b><p class="mut">The treasurer collects. The president or secretary approves. Approved entries cannot be edited or deleted. Mistakes are fixed with a reverse or adjustment entry. Every approval is written to the audit log.</p></div>`); return true;
+    const body = tab === 'done' ? tbl(['Receipt', 'Member', 'Date', 'Type', 'Amount', 'Method', 'Entered by', 'Approved by', ''], done.map(r => [e(r.no), e(r.member_id) + ' ' + e(mname(r.member_id)), fmtD(r.paid_on), e(r.kind), money(r.amount), e(r.method) + (r.txn ? '<div class="mut">' + e(r.txn) + '</div>' : ''), e(r.by || ''), e(r.approved_by || ''), `<div class="row" style="gap:6px;flex-wrap:nowrap"><a class="btn o s" href="/admin/print?t=receipt&id=${encodeURIComponent(r.no)}">Receipt</a>${isApprover(u) ? `<a class="btn o s" href="/admin/payedit?no=${encodeURIComponent(r.no)}">Edit</a>` : ''}</div>`]), 'No approved payments yet.') : tab === 'pay' ? tbl(['Member', 'Date', 'Type', 'Amount', 'Method', 'Collected by', ''], pr.map(r => [e(r.member_id) + ' ' + e(mname(r.member_id)), fmtD(r.paid_on), e(r.kind), money(r.amount), e(r.method) + (r.txn ? '<div class="mut">' + e(r.txn) + '</div>' : ''), e(r.by), `<div class="row" style="gap:6px;flex-wrap:nowrap">${btns('pay', r.no, r.by)}<a class="btn o s" href="/admin/payedit?no=${encodeURIComponent(r.no)}">Edit</a></div>`]), 'No payments waiting.') : tab === 'exp' ? tbl(['Date', 'Head', 'Paid to', 'Amount', 'Requested by', ''], ex.map(r => [fmtD(r.date), e(r.head), e(r.paid_to), money(r.amount), e(r.requested_by), btns('exp', r.id, r.requested_by)]), 'No expenses waiting.') : tbl(['Borrower', 'Amount', 'Instalment', 'Requested by', ''], ln.map(r => [e(r.member_id) + ' ' + e(mname(r.member_id)), money(r.amount), money(r.inst_amount) + ' × ' + r.inst_count, e(r.requested_by), btns('loan', r.id, r.requested_by)]), 'No loans waiting.');
+    out('/admin/approvals', 'Approvals', 'Entries from the treasurer wait here for the President or Secretary. Payments entered by the Administrator, President or Secretary are approved immediately and appear under Approved payments.', `<div class="row" style="margin-bottom:14px">${tabs}</div>${body}<div class="card" style="margin-top:16px"><b>RULES</b><p class="mut">The treasurer collects. The president or secretary approves. Approved payments can be corrected with the Edit button (preview first, receipt number stays, ledger and accounts update automatically). Every approval and every edit is written to the audit log.</p></div>`); return true;
   }
   // ----- ledger
   if (p === '/admin/ledger') {
